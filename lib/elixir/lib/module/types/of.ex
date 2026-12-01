@@ -130,7 +130,7 @@ defmodule Module.Types.Of do
 
           true when reverse_arrow == :include_none ->
             data = %{
-              data
+              stale_data(data)
               | type: none(),
                 off_traces: new_trace(expr, none(), stack, off_traces)
             }
@@ -141,7 +141,7 @@ defmodule Module.Types.Of do
             if reverse_arrow == :throw_none, do: throw(:guard_fail)
 
             data = %{
-              data
+              stale_data(data)
               | type: new_type,
                 off_traces: new_trace(expr, new_type, stack, off_traces)
             }
@@ -175,6 +175,32 @@ defmodule Module.Types.Of do
         end
     end
   end
+
+  @doc """
+  Marks the variable as stale.
+
+  Variables are stale when their types change without propagating
+  the change to the variables bound by the same pattern, such as when
+  refining a variable in a guard or in a condition. Stale variables
+  propagate their whole types, instead of their refinements, the next
+  time they change. See `Module.Types.Pattern.of_changed/3`.
+  """
+  def stale_var(version, context) do
+    update_in(context.vars[version], &stale_data/1)
+  end
+
+  defp stale_data(%{deps: deps} = data) when deps == %{}, do: data
+  defp stale_data(data), do: Map.put(data, :stale, true)
+
+  @doc """
+  Returns the type a body refinement intersected the variable with.
+
+  Body refinements of gradual variables keep their static part as is
+  and intersect their dynamic part with the upper bound of the given
+  type (see `compatible_intersection/2`), which is what we return.
+  """
+  def body_refinement(new_type, type),
+    do: opt_union(dynamic(upper_bound(type)), lower_bound(new_type))
 
   @doc """
   Refines the type of a variable.
@@ -291,12 +317,13 @@ defmodule Module.Types.Of do
           context
 
         type ->
-          {_type, refined?, context} = refine_body_var(version, type, expr, stack, context)
+          {new_type, refined?, context} = refine_body_var(version, type, expr, stack, context)
 
           # Propagate the refinement to variables bound by the same pattern
           if refined? and context.vars[version].deps != %{} and
                stack.reverse_arrow in [nil, :cache] do
-            Module.Types.Pattern.of_changed([version], stack, context)
+            refinement = body_refinement(new_type, type)
+            Module.Types.Pattern.of_changed([{version, refinement}], stack, context)
           else
             context
           end

@@ -5095,6 +5095,99 @@ defmodule Module.Types.DescrTest do
     test "map" do
       refute disjoint?(open_map(), open_map(a: {integer(), false}))
     end
+
+    test "map unions and negations" do
+      a_int = open_map(a: {integer(), false})
+      a_atom = open_map(a: {atom(), false})
+      b_int = open_map(b: {integer(), false})
+      struct = closed_map(__struct__: {atom([Foo]), false}, a: {term(), false})
+
+      types = [
+        a_int,
+        a_atom,
+        b_int,
+        struct,
+        bare_union(a_int, b_int),
+        bare_union(a_atom, struct),
+        bare_difference(open_map(), a_int),
+        bare_difference(bare_union(a_int, b_int), a_atom),
+        bare_difference(struct, a_int),
+        # Nested maps are checked when computing field disjointness
+        open_map(c: {bare_union(a_int, b_int), false}),
+        open_map(c: {bare_difference(open_map(), a_int), false}),
+        closed_map(c: {bare_union(a_atom, struct), false})
+      ]
+
+      for left <- types, right <- types do
+        assert disjoint?(left, right) == empty?(bare_intersection(left, right)),
+               "expected disjoint?(#{to_quoted_string(left)}, #{to_quoted_string(right)}) " <>
+                 "to match emptiness of their intersection"
+      end
+
+      assert disjoint?(a_int, a_atom)
+      assert disjoint?(struct, b_int)
+      assert disjoint?(bare_union(struct, a_atom), bare_difference(b_int, a_atom))
+      refute disjoint?(bare_union(a_int, struct), a_atom)
+      refute disjoint?(bare_union(a_int, b_int), a_atom)
+      assert disjoint?(bare_difference(bare_union(a_int, b_int), b_int), a_atom)
+    end
+
+    test "tuple unions and negations" do
+      int_atom = tuple([integer(), atom()])
+      atom_int = tuple([atom(), integer()])
+      open_int = open_tuple([integer()])
+      open_atom = open_tuple([atom()])
+
+      types = [
+        int_atom,
+        atom_int,
+        open_int,
+        open_atom,
+        bare_union(int_atom, atom_int),
+        bare_difference(open_int, int_atom),
+        bare_difference(bare_union(open_int, open_atom), atom_int),
+        tuple([bare_union(int_atom, open_atom)]),
+        tuple([bare_difference(open_int, int_atom)])
+      ]
+
+      for left <- types, right <- types do
+        assert disjoint?(left, right) == empty?(bare_intersection(left, right)),
+               "expected disjoint?(#{to_quoted_string(left)}, #{to_quoted_string(right)}) " <>
+                 "to match emptiness of their intersection"
+      end
+
+      assert disjoint?(int_atom, atom_int)
+      assert disjoint?(bare_difference(open_int, int_atom), int_atom)
+      refute disjoint?(bare_difference(open_int, int_atom), open_int)
+    end
+
+    test "list unions and negations" do
+      ints = non_empty_list(integer())
+      atoms = non_empty_list(atom())
+      improper = non_empty_list(integer(), atom())
+
+      types = [
+        ints,
+        atoms,
+        improper,
+        list(term()),
+        bare_union(ints, atoms),
+        bare_union(ints, improper),
+        bare_difference(non_empty_list(term()), ints),
+        bare_difference(bare_union(ints, improper), ints),
+        non_empty_list(bare_union(ints, atoms)),
+        non_empty_list(bare_difference(non_empty_list(term()), ints))
+      ]
+
+      for left <- types, right <- types do
+        assert disjoint?(left, right) == empty?(bare_intersection(left, right)),
+               "expected disjoint?(#{to_quoted_string(left)}, #{to_quoted_string(right)}) " <>
+                 "to match emptiness of their intersection"
+      end
+
+      assert disjoint?(bare_difference(bare_union(ints, improper), ints), ints)
+      refute disjoint?(bare_difference(non_empty_list(term()), ints), atoms)
+    end
   end
 
   describe "to_quoted" do

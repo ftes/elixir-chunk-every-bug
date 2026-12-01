@@ -2819,25 +2819,13 @@ defmodule Module.Types.Descr do
   defp list_difference(bdd1, bdd2), do: bdd_difference(bdd1, bdd2)
 
   defp list_empty?(@non_empty_list_top, _seen), do: false
+  defp list_empty?(bdd, seen), do: bdd_empty?(:list, bdd, seen)
 
-  defp list_empty?(bdd, seen) do
-    key = empty_bdd_seen_key(:list, bdd)
+  defp list_line_intersection({list1, last1}, bdd_leaf(list2, last2), seen) do
+    list = bare_intersection(list1, list2)
+    last = bare_intersection(last1, last2)
 
-    if :erlang.is_map_key(key, seen) do
-      true
-    else
-      seen = Map.put(seen, key, true)
-
-      :lists.all(
-        fn {pos, negs} ->
-          case non_empty_list_literals_intersection(pos, seen) do
-            :empty -> true
-            {list, last} -> list_line_empty?(list, last, negs, seen)
-          end
-        end,
-        bdd_to_dnf(bdd)
-      )
-    end
+    if empty_seen?(list, seen) or empty_seen?(last, seen), do: :empty, else: {list, last}
   end
 
   defp list_line_empty?(list_type, last_type, negs, seen) do
@@ -3381,7 +3369,7 @@ defmodule Module.Types.Descr do
 
   defp map_new(tag, fields), do: bdd_leaf_new(tag, fields)
 
-  defp map_leaf_empty?(bdd_leaf(tag, fields)), do: init_map_line_empty?(tag, fields, [])
+  defp map_leaf_empty?(bdd_leaf(tag, fields)), do: map_line_empty?(tag, fields, [])
 
   defp map_only?(descr), do: empty?(Map.delete(descr, :map))
 
@@ -3610,63 +3598,15 @@ defmodule Module.Types.Descr do
   defp map_bdd_to_dnf_remove_empty(bdd) do
     :lists.foldl(
       fn {tag, fields, negs} = line, acc ->
-        if init_map_line_empty?(tag, fields, negs), do: acc, else: [line | acc]
+        if map_line_empty?(tag, fields, negs), do: acc, else: [line | acc]
       end,
       [],
-      map_bdd_to_dnf([], {:open, []}, [], bdd, %{})
+      bdd_lines_to_dnf(:map, [], {:open, []}, [], bdd, %{})
     )
   end
 
   defp map_bdd_to_dnf_with_empty(bdd) do
-    map_bdd_to_dnf([], {:open, []}, [], bdd, %{}) |> Enum.reverse()
-  end
-
-  # Converts a map BDD to DNF lines with the intersection of their positive
-  # literals. We intersect the positive literals as we traverse the BDD, so
-  # we can discard whole subtrees as soon as their positives are disjoint.
-  defp map_bdd_to_dnf(acc, _pos, _negs, :bdd_bot, _seen), do: acc
-  defp map_bdd_to_dnf(acc, {tag, fields}, negs, :bdd_top, _seen), do: [{tag, fields, negs} | acc]
-
-  defp map_bdd_to_dnf(acc, pos, negs, bdd_leaf(_, _) = lit, seen) do
-    case map_line_intersection(pos, lit, seen) do
-      :empty -> acc
-      {tag, fields} -> [{tag, fields, negs} | acc]
-    end
-  end
-
-  defp map_bdd_to_dnf(acc, pos, negs, {_, lit, c, u, d}, seen) do
-    acc = map_bdd_to_dnf(acc, pos, negs, u, seen)
-
-    acc =
-      case map_line_intersection(pos, lit, seen) do
-        :empty -> acc
-        pos -> map_bdd_to_dnf(acc, pos, negs, c, seen)
-      end
-
-    map_bdd_to_dnf(acc, pos, [lit | negs], d, seen)
-  end
-
-  # Same as map_bdd_to_dnf/5 but checks if all lines are empty,
-  # stopping as soon as it finds a non-empty one.
-  defp map_bdd_empty?(_pos, _negs, :bdd_bot, _seen), do: true
-
-  defp map_bdd_empty?({tag, fields}, negs, :bdd_top, seen),
-    do: init_map_line_empty?(tag, fields, negs, seen)
-
-  defp map_bdd_empty?(pos, negs, bdd_leaf(_, _) = lit, seen) do
-    case map_line_intersection(pos, lit, seen) do
-      :empty -> true
-      {tag, fields} -> init_map_line_empty?(tag, fields, negs, seen)
-    end
-  end
-
-  defp map_bdd_empty?(pos, negs, {_, lit, c, u, d}, seen) do
-    map_bdd_empty?(pos, [lit | negs], d, seen) and
-      case map_line_intersection(pos, lit, seen) do
-        :empty -> true
-        pos -> map_bdd_empty?(pos, negs, c, seen)
-      end and
-      map_bdd_empty?(pos, negs, u, seen)
+    bdd_lines_to_dnf(:map, [], {:open, []}, [], bdd, %{}) |> Enum.reverse()
   end
 
   defp map_line_intersection({tag, fields}, bdd_leaf(next_tag, next_fields), seen) do
@@ -3777,15 +3717,24 @@ defmodule Module.Types.Descr do
         :empty
 
       negative ->
+        # Negatives can only remove values from the field, so if adding
+        # the whole field does not change acc, there is nothing to remove
+        full_acc = field_opt_union(field, acc, %{})
+
         acc =
-          if map_pair_projection_keeps_full_fst?(negative, bdd) do
-            field_opt_union(field, acc, %{})
-          else
-            :lists.foldl(
-              fn {field, _}, acc -> field_opt_union(field, acc, %{}) end,
-              acc,
-              map_remove_negative(negative, field, bdd)
-            )
+          cond do
+            full_acc == acc ->
+              acc
+
+            map_pair_projection_keeps_full_fst?(negative, bdd) ->
+              full_acc
+
+            true ->
+              :lists.foldl(
+                fn {field, _}, acc -> field_opt_union(field, acc, %{}) end,
+                acc,
+                map_remove_negative(negative, field, bdd)
+              )
           end
 
         {acc, field, bdd, negative}
@@ -3806,7 +3755,18 @@ defmodule Module.Types.Descr do
   # remaining maps, the full key-value side survives; dually, if at least one
   # key-value sample avoids all negative key values, the full map-shape side
   # survives. If neither shortcut applies, we fall back to the regular split.
-  defp map_pair_projection_keeps_full_fst?(negative, bdd) do
+  #
+  # As the lines are not empty, if every negative remaining map requires a key
+  # the remaining map may not have, the remaining map without those keys avoids
+  # them all, so we can skip computing the union of the negatives.
+  defp map_pair_projection_keeps_full_fst?(negative, bdd_leaf(_, fields) = bdd) do
+    :lists.all(
+      fn {_neg_value, bdd_leaf(_, neg_fields)} -> map_line_avoids_neg?(fields, neg_fields) end,
+      negative
+    ) or map_pair_projection_keeps_full_fst_union?(negative, bdd)
+  end
+
+  defp map_pair_projection_keeps_full_fst_union?(negative, bdd) do
     neg_bdd =
       :lists.foldl(
         fn {_neg_value, neg_bdd}, acc -> map_union(neg_bdd, acc) end,
@@ -5159,53 +5119,72 @@ defmodule Module.Types.Descr do
   end
 
   # Short-circuits if it finds a non-empty map line in the union.
-  defp map_empty?(bdd, seen) do
-    key = empty_bdd_seen_key(:map, bdd)
+  defp map_empty?(bdd, seen), do: bdd_empty?(:map, bdd, seen)
 
-    if :erlang.is_map_key(key, seen) do
-      true
-    else
-      seen = Map.put(seen, key, true)
-      map_bdd_empty?({:open, []}, [], bdd, seen)
-    end
-  end
+  defp map_line_empty?(tag, fields, negs), do: map_line_empty?(tag, fields, negs, %{})
 
-  defp init_map_line_empty?(tag, fields, negs), do: init_map_line_empty?(tag, fields, negs, %{})
-
-  defp init_map_line_empty?(tag, fields, negs, seen) do
+  defp map_line_empty?(tag, fields, negs, seen) do
     :lists.any(
       fn {_key, {type, optional?}} -> not optional? and empty_seen?(type, seen) end,
       fields_to_list(fields)
     ) or
-      map_line_empty?(tag, fields, negs, seen)
+      (not map_line_avoids_negs?(fields, negs) and
+         map_line_negs_empty?(tag, fields, negs, seen))
   end
 
-  # These positives get checked once when calling init_map_line_empty?, and then every time
+  # If every negative requires a key that the positive may not have,
+  # the positive without all of those keys is not in any negative,
+  # so the line is not empty. This avoids splitting the line on each
+  # negative, which is common when subtracting previous clauses.
+  defp map_line_avoids_negs?(_fields, []), do: false
+
+  defp map_line_avoids_negs?(fields, negs) do
+    :lists.all(
+      fn bdd_leaf(_neg_tag, neg_fields) -> map_line_avoids_neg?(fields, neg_fields) end,
+      negs
+    )
+  end
+
+  # Walks the sorted fields of the positive and of the negative at once,
+  # looking for a key required by the negative which the positive may lack.
+  defp map_line_avoids_neg?([{k1, _} | t1], [{k2, _} | _] = l2) when k1 < k2,
+    do: map_line_avoids_neg?(t1, l2)
+
+  defp map_line_avoids_neg?([{k, {_, optional?}} | t1], [{k, {_, neg_optional?}} | t2]),
+    do: (optional? and not neg_optional?) or map_line_avoids_neg?(t1, t2)
+
+  # The key is only in the negative, so the positive may lack it
+  defp map_line_avoids_neg?(l1, [{_, {_, neg_optional?}} | t2]),
+    do: not neg_optional? or map_line_avoids_neg?(l1, t2)
+
+  defp map_line_avoids_neg?(_l1, []), do: false
+
+  # These positives get checked once when calling map_line_empty?, and then every time
   # an intersection or difference is computed, its emptiness is checked again.
   # So they are all necessarily non-empty.
-  defp map_line_empty?(_, _pos, [], _seen), do: false
+  defp map_line_negs_empty?(_, _pos, [], _seen), do: false
 
-  defp map_line_empty?(_, _, [bdd_leaf(:open, []) | _], _seen), do: true
+  defp map_line_negs_empty?(_, _, [bdd_leaf(:open, []) | _], _seen), do: true
 
-  defp map_line_empty?(:open, fs, [bdd_leaf(:closed, _) | negs], seen),
-    do: map_line_empty?(:open, fs, negs, seen)
+  defp map_line_negs_empty?(:open, fs, [bdd_leaf(:closed, _) | negs], seen),
+    do: map_line_negs_empty?(:open, fs, negs, seen)
 
-  defp map_line_empty?(tag, fields, [bdd_leaf(neg_tag, neg_fields) | negs], seen) do
+  defp map_line_negs_empty?(tag, fields, [bdd_leaf(neg_tag, neg_fields) | negs], seen) do
     if map_check_domain_keys?(tag, neg_tag, seen) do
       if tag == :closed or neg_tag == :open do
         # This implements the same map line check as tuples
         case map_line_disjoint(fields, neg_fields, tag, neg_tag, [], seen) do
-          :disjoint -> map_line_empty?(tag, fields, negs, seen)
+          :disjoint -> map_line_negs_empty?(tag, fields, negs, seen)
           entries -> map_line_meet_empty?(entries, tag, [], negs, seen)
         end
       else
         map_line_fields_empty?(fields, neg_fields, tag, neg_tag, fields, negs, seen)
       end
     else
-      map_line_empty?(tag, fields, negs, seen)
+      map_line_negs_empty?(tag, fields, negs, seen)
     end
   catch
-    :closed -> map_line_empty?(tag, fields, negs, seen)
+    :closed -> map_line_negs_empty?(tag, fields, negs, seen)
   end
 
   # Aligns the fields of the positive and negative maps, checking upfront if
@@ -5306,7 +5285,7 @@ defmodule Module.Types.Descr do
       reverse_meet = :lists.reverse(acc_meet, [{key, {diff, diff_optional?}} | t1])
 
       # The meet is only computed if the difference is empty
-      if map_line_empty?(tag, reverse_meet, negs, seen) do
+      if map_line_negs_empty?(tag, reverse_meet, negs, seen) do
         meet = {bare_intersection(type, neg_type), optional? and neg_optional?}
         map_line_meet_empty?(entries, tag, [{key, meet} | acc_meet], negs, seen)
       else
@@ -5415,7 +5394,7 @@ defmodule Module.Types.Descr do
     optional? = optional1? and not optional2?
 
     field_empty_seen?(diff, optional?, seen) or
-      map_line_empty?(tag, fields_store(key, {diff, optional?}, fields), negs, seen)
+      map_line_negs_empty?(tag, fields_store(key, {diff, optional?}, fields), negs, seen)
   end
 
   # Verify the domain condition from equation (22) in paper ICFP'23 https://www.irif.fr/~gc/papers/icfp23.pdf
@@ -5849,64 +5828,15 @@ defmodule Module.Types.Descr do
   defp tuple_difference(bdd1, bdd2),
     do: bdd_difference(bdd1, bdd2)
 
-  # Converts a tuple BDD to DNF lines with the intersection of their positive
-  # literals. We intersect the positive literals as we traverse the BDD, so
-  # we can discard whole subtrees as soon as their sizes are disjoint. The
-  # emptiness of the elements is checked once per line, see tuple_line_elements_empty?/2.
-  defp tuple_bdd_to_dnf(acc, _pos, _negs, :bdd_bot), do: acc
-  defp tuple_bdd_to_dnf(acc, {tag, elements}, negs, :bdd_top), do: [{tag, elements, negs} | acc]
-
-  defp tuple_bdd_to_dnf(acc, pos, negs, bdd_leaf(_, _) = lit) do
-    case tuple_line_intersection(pos, lit) do
-      :empty -> acc
-      {tag, elements} -> [{tag, elements, negs} | acc]
-    end
-  end
-
-  defp tuple_bdd_to_dnf(acc, pos, negs, {_, lit, c, u, d}) do
-    acc = tuple_bdd_to_dnf(acc, pos, negs, u)
-
-    acc =
-      case tuple_line_intersection(pos, lit) do
-        :empty -> acc
-        pos -> tuple_bdd_to_dnf(acc, pos, negs, c)
-      end
-
-    tuple_bdd_to_dnf(acc, pos, [lit | negs], d)
-  end
-
-  # Same as tuple_bdd_to_dnf/4 but checks if all lines are empty,
-  # stopping as soon as it finds a non-empty one.
-  defp tuple_bdd_empty?(_pos, _negs, :bdd_bot, _seen), do: true
-
-  defp tuple_bdd_empty?({tag, elements}, negs, :bdd_top, seen),
-    do: tuple_line_empty_seen?(tag, elements, negs, seen)
-
-  defp tuple_bdd_empty?(pos, negs, bdd_leaf(_, _) = lit, seen) do
-    case tuple_line_intersection(pos, lit) do
-      :empty -> true
-      {tag, elements} -> tuple_line_empty_seen?(tag, elements, negs, seen)
-    end
-  end
-
-  defp tuple_bdd_empty?(pos, negs, {_, lit, c, u, d}, seen) do
-    tuple_bdd_empty?(pos, [lit | negs], d, seen) and
-      case tuple_line_intersection(pos, lit) do
-        :empty -> true
-        pos -> tuple_bdd_empty?(pos, negs, c, seen)
-      end and
-      tuple_bdd_empty?(pos, negs, u, seen)
-  end
-
-  defp tuple_line_empty_seen?(tag, elements, negs, seen) do
+  defp tuple_line_empty?(tag, elements, negs, seen) do
     cond do
       tuple_line_elements_empty?(elements, seen) -> true
       negs == [] -> false
-      true -> tuple_line_empty?(tag, elements, negs, seen)
+      true -> tuple_line_negs_empty?(tag, elements, negs, seen)
     end
   end
 
-  defp tuple_line_intersection({tag1, elements1}, bdd_leaf(tag2, elements2)) do
+  defp tuple_line_intersection({tag1, elements1}, bdd_leaf(tag2, elements2), _seen) do
     case tuple_sizes_strategy(tag1, length(elements1), tag2, length(elements2)) do
       :disjoint ->
         :empty
@@ -5927,28 +5857,19 @@ defmodule Module.Types.Descr do
     zip_intersection(rest1, rest2, [intersection_fun.(type1, type2) | acc], intersection_fun)
   end
 
-  defp tuple_empty?(bdd, seen) do
-    key = empty_bdd_seen_key(:tuple, bdd)
+  defp tuple_empty?(bdd, seen), do: bdd_empty?(:tuple, bdd, seen)
 
-    if :erlang.is_map_key(key, seen) do
-      true
-    else
-      seen = Map.put(seen, key, true)
+  defp tuple_line_negs_empty?(tag, elements, negs),
+    do: tuple_line_negs_empty?(tag, elements, negs, %{})
 
-      tuple_bdd_empty?({:open, []}, [], bdd, seen)
-    end
-  end
-
-  defp tuple_line_empty?(tag, elements, negs), do: tuple_line_empty?(tag, elements, negs, %{})
-
-  defp tuple_line_empty?(_, _, [], _seen), do: false
+  defp tuple_line_negs_empty?(_, _, [], _seen), do: false
 
   # Open empty negation makes it empty
-  defp tuple_line_empty?(_, _, [bdd_leaf(:open, []) | _], _seen), do: true
+  defp tuple_line_negs_empty?(_, _, [bdd_leaf(:open, []) | _], _seen), do: true
   # Open positive can't be emptied by a single closed negative
-  defp tuple_line_empty?(:open, _pos, [bdd_leaf(:closed, _)], _seen), do: false
+  defp tuple_line_negs_empty?(:open, _pos, [bdd_leaf(:closed, _)], _seen), do: false
 
-  defp tuple_line_empty?(tag, elements, [bdd_leaf(neg_tag, neg_elements) | negs], seen) do
+  defp tuple_line_negs_empty?(tag, elements, [bdd_leaf(neg_tag, neg_elements) | negs], seen) do
     n = length(elements)
     m = length(neg_elements)
 
@@ -5956,14 +5877,14 @@ defmodule Module.Types.Descr do
     # 1. When removing larger tuples from a fixed-size positive tuple
     # 2. When removing smaller tuples from larger tuples
     if (tag == :closed and n < m) or (neg_tag == :closed and n > m) do
-      tuple_line_empty?(tag, elements, negs, seen)
+      tuple_line_negs_empty?(tag, elements, negs, seen)
     else
       # Compute all meets upfront. If any of them is empty, the negative tuple
       # is disjoint from the line, so we skip it before splitting the line on
       # earlier elements.
       case tuple_elements_meets(elements, neg_elements, [], seen) do
         :disjoint ->
-          tuple_line_empty?(tag, elements, negs, seen)
+          tuple_line_negs_empty?(tag, elements, negs, seen)
 
         meets ->
           tuple_elements_empty?([], tag, elements, neg_elements, meets, negs, seen) and
@@ -6014,7 +5935,7 @@ defmodule Module.Types.Descr do
       # The element is a subtype of the negative element, so their intersection is ty.
       tuple_elements_empty?([ty | acc_meet], tag, elements, neg_elements, meets, negs, seen)
     else
-      tuple_line_empty?(tag, :lists.reverse(acc_meet, [diff | elements]), negs, seen) and
+      tuple_line_negs_empty?(tag, :lists.reverse(acc_meet, [diff | elements]), negs, seen) and
         tuple_elements_empty?([meet | acc_meet], tag, elements, neg_elements, meets, negs, seen)
     end
   end
@@ -6027,12 +5948,13 @@ defmodule Module.Types.Descr do
     # closed, we also need to consider tuples of size at least m + 1.
     tag == :closed or
       (tuple_empty_sizes?(n, m, elements, negs, seen) and
-         (neg_tag == :open or tuple_line_empty?(:open, tuple_fill(elements, m + 1), negs, seen)))
+         (neg_tag == :open or
+            tuple_line_negs_empty?(:open, tuple_fill(elements, m + 1), negs, seen)))
   end
 
   # Checks the closed tuples of sizes n to m - 1.
   defp tuple_empty_sizes?(n, m, elements, negs, seen) when n < m do
-    tuple_line_empty?(:closed, tuple_fill(elements, n), negs, seen) and
+    tuple_line_negs_empty?(:closed, tuple_fill(elements, n), negs, seen) and
       tuple_empty_sizes?(n + 1, m, elements, negs, seen)
   end
 
@@ -6167,7 +6089,7 @@ defmodule Module.Types.Descr do
           do: [],
           else: tuple_eliminate_negations(tag, elements, negs)
       end,
-      tuple_bdd_to_dnf([], {:open, []}, [], bdd)
+      bdd_lines_to_dnf(:tuple, [], {:open, []}, [], bdd, %{})
     )
     # We want to avoid each_singleton? from failing,
     # so we remove contiguous duplicates (cheaper than uniq)
@@ -6181,12 +6103,13 @@ defmodule Module.Types.Descr do
   defp tuple_bdd_to_dnf_with_negations(bdd) do
     :lists.foldl(
       fn {tag, elements, negs} = line, acc ->
-        if tuple_line_elements_empty?(elements, %{}) or tuple_line_empty?(tag, elements, negs),
-          do: acc,
-          else: [line | acc]
+        if tuple_line_elements_empty?(elements, %{}) or
+             tuple_line_negs_empty?(tag, elements, negs),
+           do: acc,
+           else: [line | acc]
       end,
       [],
-      tuple_bdd_to_dnf([], {:open, []}, [], bdd)
+      bdd_lines_to_dnf(:tuple, [], {:open, []}, [], bdd, %{})
     )
   end
 
@@ -6349,20 +6272,28 @@ defmodule Module.Types.Descr do
           acc
 
         {value, bdd} ->
-          negative = tuple_split_negative_pairs(negs, index)
+          # Negatives can only remove values from the element, so if adding
+          # the whole element does not change acc, there is nothing to remove
+          full_descr = opt_union(value, acc_descr)
 
-          value =
+          if full_descr == acc_descr do
+            acc
+          else
+            negative = tuple_split_negative_pairs(negs, index)
+
             if tuple_pair_projection_keeps_full_fst?(negative, bdd) do
-              value
+              {full_descr, acc_optional?}
             else
-              :lists.foldl(
-                fn {field, _}, acc -> opt_union(field, acc) end,
-                none(),
-                tuple_project_negative_pairs(negative, value, bdd)
-              )
-            end
+              descr =
+                :lists.foldl(
+                  fn {field, _}, acc -> opt_union(field, acc) end,
+                  acc_descr,
+                  tuple_project_negative_pairs(negative, value, bdd)
+                )
 
-          {opt_union(value, acc_descr), acc_optional?}
+              {descr, acc_optional?}
+            end
+          end
       end
 
     tuple_bdd_fetch_lines(lines, index, acc)
@@ -7330,6 +7261,53 @@ defmodule Module.Types.Descr do
 
   defp bdd_open_leaf_intersection(bdd, leaf, _subtype?), do: bdd_intersection(bdd, leaf)
 
+  # Intersects a BDD with a closed leaf (or any list leaf) by pushing the
+  # leaf down the BDD and intersecting it eagerly with the literals it meets.
+  # Unlike open leaves, closed leaves are often disjoint from most literals
+  # (for example, a struct against open maps requiring keys the struct does
+  # not have), so the eager intersection prunes those branches instead of
+  # carrying all literals around in later operations.
+  #
+  # Take B = {a, C, U, D} = (a and C) or U or (not a and D), then:
+  #
+  #     B and leaf = (a and leaf and C) or (U and leaf) or ((D and leaf) and not a)
+  #
+  # When C = :bdd_top, (a and leaf and C) is (a and leaf), which
+  # `intersection` computes eagerly. When C = :bdd_bot, it is empty.
+  # Otherwise, we fall back to bdd_intersection/2.
+  #
+  # `intersection` is the optimized intersection of the given kind, so it
+  # checks for recursive types when intersecting leaves. Since eager
+  # intersections compute new literals, which are not shared with other
+  # types (see bdd_open_leaf_intersection/3), we fall back to
+  # bdd_intersection/2 whenever the leaf is the literal itself.
+  defp bdd_closed_leaf_intersection(bdd_leaf(_, _) = lit, leaf, intersection),
+    do: intersection.(lit, leaf)
+
+  defp bdd_closed_leaf_intersection({_, leaf, _, _, _} = bdd, leaf, _intersection),
+    do: bdd_intersection(bdd, leaf)
+
+  defp bdd_closed_leaf_intersection({_, a, c, u, d}, leaf, intersection)
+       when c in [:bdd_top, :bdd_bot] do
+    result = bdd_closed_leaf_intersection(u, leaf, intersection)
+
+    result =
+      if c == :bdd_top,
+        do: bdd_union(intersection.(a, leaf), result),
+        else: result
+
+    if d == :bdd_bot do
+      result
+    else
+      d
+      |> bdd_closed_leaf_intersection(leaf, intersection)
+      |> bdd_difference(a)
+      |> bdd_union(result)
+    end
+  end
+
+  defp bdd_closed_leaf_intersection(bdd, leaf, _intersection), do: bdd_intersection(bdd, leaf)
+
   # {lit, c, u, d} = (lit and c) or u or (not lit and d),
   # so its negation is ((lit and not c) or (not lit and not d)) and not u.
   def bdd_negation(:bdd_top), do: :bdd_bot
@@ -7422,6 +7400,19 @@ defmodule Module.Types.Descr do
     end
   end
 
+  # Maps, tuples, and lists are checked lazily, see bdd_disjoint?/4.
+  defp iterator_non_disjoint_intersection?({key, v1, iterator}, map, seen)
+       when key in [:map, :tuple, :list] do
+    case map do
+      %{^key => v2} ->
+        not bdd_disjoint?(key, v1, v2, seen) or
+          iterator_non_disjoint_intersection?(:maps.next(iterator), map, seen)
+
+      %{} ->
+        iterator_non_disjoint_intersection?(:maps.next(iterator), map, seen)
+    end
+  end
+
   defp iterator_non_disjoint_intersection?({key, v1, iterator}, map, seen) do
     with %{^key => v2} <- map,
          value when value not in @empty_intersection <- bare_intersection(key, v1, v2),
@@ -7433,6 +7424,111 @@ defmodule Module.Types.Descr do
   end
 
   defp iterator_non_disjoint_intersection?(:none, _map, _seen), do: false
+
+  # Checks if the intersection of two BDDs of the given kind is empty
+  # without computing it. We walk the lines of the first BDD, accumulating
+  # its positives and negatives, and then check the lines of the second BDD
+  # starting from them, stopping as soon as a non-empty line is found.
+  defp bdd_disjoint?(_kind, :bdd_bot, _bdd2, _seen), do: true
+  defp bdd_disjoint?(_kind, _bdd1, :bdd_bot, _seen), do: true
+  defp bdd_disjoint?(kind, bdd, bdd, seen), do: empty_key?(kind, bdd, seen)
+
+  defp bdd_disjoint?(kind, bdd1, bdd2, seen) do
+    key = [{:disjoint, kind}, bdd1 | bdd2]
+
+    if :erlang.is_map_key(key, seen) do
+      true
+    else
+      seen = Map.put(seen, key, true)
+      bdd_lines_empty?(kind, bdd_line_top(kind), [], bdd1, bdd2, seen)
+    end
+  end
+
+  # Checks if all lines of a BDD of the given kind are empty, stopping as
+  # soon as it finds a non-empty one, where `seen` tracks recursive types.
+  defp bdd_empty?(kind, bdd, seen) do
+    key = empty_bdd_seen_key(kind, bdd)
+
+    if :erlang.is_map_key(key, seen) do
+      true
+    else
+      seen = Map.put(seen, key, true)
+      bdd_lines_empty?(kind, bdd_line_top(kind), [], bdd, :bdd_top, seen)
+    end
+  end
+
+  # Walks the lines of the BDD starting from the given positive and negatives.
+  # Positive literals are intersected as we traverse the BDD, so we can discard
+  # whole subtrees as soon as their positives are disjoint. Once a line reaches
+  # the top, it continues into `next`, which allows us to check the lines of
+  # the intersection of two BDDs without computing it.
+  defp bdd_lines_empty?(_kind, _pos, _negs, :bdd_bot, _next, _seen), do: true
+
+  defp bdd_lines_empty?(kind, pos, negs, :bdd_top, :bdd_top, seen),
+    do: bdd_line_empty?(kind, pos, negs, seen)
+
+  defp bdd_lines_empty?(kind, pos, negs, :bdd_top, next, seen),
+    do: bdd_lines_empty?(kind, pos, negs, next, :bdd_top, seen)
+
+  defp bdd_lines_empty?(kind, pos, negs, bdd_leaf(_, _) = lit, next, seen) do
+    case bdd_line_intersection(kind, pos, lit, seen) do
+      :empty -> true
+      pos -> bdd_lines_empty?(kind, pos, negs, :bdd_top, next, seen)
+    end
+  end
+
+  defp bdd_lines_empty?(kind, pos, negs, {_, lit, c, u, d}, next, seen) do
+    bdd_lines_empty?(kind, pos, [lit | negs], d, next, seen) and
+      case bdd_line_intersection(kind, pos, lit, seen) do
+        :empty -> true
+        pos -> bdd_lines_empty?(kind, pos, negs, c, next, seen)
+      end and
+      bdd_lines_empty?(kind, pos, negs, u, next, seen)
+  end
+
+  # Converts a BDD of the given kind to DNF lines with the intersection of
+  # their positive literals, discarding whole subtrees as soon as their
+  # positives are disjoint.
+  defp bdd_lines_to_dnf(_kind, acc, _pos, _negs, :bdd_bot, _seen), do: acc
+
+  defp bdd_lines_to_dnf(_kind, acc, {tag, args}, negs, :bdd_top, _seen),
+    do: [{tag, args, negs} | acc]
+
+  defp bdd_lines_to_dnf(kind, acc, pos, negs, bdd_leaf(_, _) = lit, seen) do
+    case bdd_line_intersection(kind, pos, lit, seen) do
+      :empty -> acc
+      {tag, args} -> [{tag, args, negs} | acc]
+    end
+  end
+
+  defp bdd_lines_to_dnf(kind, acc, pos, negs, {_, lit, c, u, d}, seen) do
+    acc = bdd_lines_to_dnf(kind, acc, pos, negs, u, seen)
+
+    acc =
+      case bdd_line_intersection(kind, pos, lit, seen) do
+        :empty -> acc
+        pos -> bdd_lines_to_dnf(kind, acc, pos, negs, c, seen)
+      end
+
+    bdd_lines_to_dnf(kind, acc, pos, [lit | negs], d, seen)
+  end
+
+  defp bdd_line_empty?(:map, {tag, fields}, negs, seen),
+    do: map_line_empty?(tag, fields, negs, seen)
+
+  defp bdd_line_empty?(:tuple, {tag, elements}, negs, seen),
+    do: tuple_line_empty?(tag, elements, negs, seen)
+
+  defp bdd_line_empty?(:list, {list, last}, negs, seen),
+    do: list_line_empty?(list, last, negs, seen)
+
+  defp bdd_line_top(:map), do: {:open, []}
+  defp bdd_line_top(:tuple), do: {:open, []}
+  defp bdd_line_top(:list), do: {:term, :term}
+
+  defp bdd_line_intersection(:map, pos, lit, seen), do: map_line_intersection(pos, lit, seen)
+  defp bdd_line_intersection(:tuple, pos, lit, seen), do: tuple_line_intersection(pos, lit, seen)
+  defp bdd_line_intersection(:list, pos, lit, seen), do: list_line_intersection(pos, lit, seen)
 
   # Checks if two static types are disjoint during emptiness checks.
   # Recursive and gradual types fall back to checking the intersection.
@@ -7588,6 +7684,12 @@ defmodule Module.Types.Descr do
       {:ok, seen} -> opt_list_leaf_intersection(bdd1, bdd2, seen)
     end
   end
+
+  defp opt_list_intersection(bdd_leaf(_, _) = leaf, {_, _, _, _, _} = bdd, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_list_intersection(&1, &2, seen))
+
+  defp opt_list_intersection({_, _, _, _, _} = bdd, bdd_leaf(_, _) = leaf, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_list_intersection(&1, &2, seen))
 
   defp opt_list_intersection(bdd1, bdd2, _seen), do: list_intersection(bdd1, bdd2)
 
@@ -7851,6 +7953,14 @@ defmodule Module.Types.Descr do
 
   defp opt_map_intersection({_, _, _, _, _} = bdd, bdd_leaf(:open, _) = leaf, _seen),
     do: bdd_open_leaf_intersection(bdd, leaf, &map_closed_subtype_of_open?/2)
+
+  # Closed maps, such as structs, are pushed down the BDD and intersected
+  # eagerly, which discards the literals they are disjoint with.
+  defp opt_map_intersection(bdd_leaf(:closed, _) = leaf, {_, _, _, _, _} = bdd, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_map_intersection(&1, &2, seen))
+
+  defp opt_map_intersection({_, _, _, _, _} = bdd, bdd_leaf(:closed, _) = leaf, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_map_intersection(&1, &2, seen))
 
   defp opt_map_intersection(bdd1, bdd2, _seen), do: map_intersection(bdd1, bdd2)
 
@@ -8267,6 +8377,12 @@ defmodule Module.Types.Descr do
 
   defp opt_tuple_intersection({_, _, _, _, _} = bdd, bdd_leaf(:open, _) = leaf, _seen),
     do: bdd_open_leaf_intersection(bdd, leaf, &tuple_closed_subtype_of_open?/2)
+
+  defp opt_tuple_intersection(bdd_leaf(:closed, _) = leaf, {_, _, _, _, _} = bdd, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_tuple_intersection(&1, &2, seen))
+
+  defp opt_tuple_intersection({_, _, _, _, _} = bdd, bdd_leaf(:closed, _) = leaf, seen),
+    do: bdd_closed_leaf_intersection(bdd, leaf, &opt_tuple_intersection(&1, &2, seen))
 
   defp opt_tuple_intersection(bdd1, bdd2, _seen), do: tuple_intersection(bdd1, bdd2)
 
